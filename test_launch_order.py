@@ -96,8 +96,84 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual('autostart off' in found[0].message, expected)
 
     def test_unfollowed_include_is_reported(self):
-        found = launch('IncludeLaunchDescription("x.launch.py")', NEEDS_A)
-        self.assertEqual(len(levels(found, 'NOTE')), 1)
+        found = launch('IncludeLaunchDescription("x.launch.py")', {})
+        self.assertIn('does not exist', levels(found, 'NOTE')[0])
+
+
+class IncludeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def write(self, name, body):
+        path = os.path.join(self.dir, name)
+        with open(path, 'w') as f:
+            f.write(f'LaunchDescription([{body}])')
+        return path
+
+    def check(self, body, deps=NEEDS_A, **kw):
+        path = self.write('top.launch.py', body)
+        with open(path) as f:
+            return lo.check_launch(f.read(), deps, path, **kw)
+
+    def test_included_nodes_keep_the_timer(self):
+        self.write('child.launch.py', node('a'))
+        found = self.check(
+            'TimerAction(period=3, actions=[IncludeLaunchDescription('
+            'PythonLaunchDescriptionSource(os.path.join(os.path.dirname('
+            f'__file__), "child.launch.py")))]), {node("b")}')
+        self.assertIn('before a at 3s', levels(found, 'ERROR')[0])
+
+    def test_package_share_path(self):
+        self.write('child.launch.py', node('a'))
+        include = ('IncludeLaunchDescription(PathJoinSubstitution('
+                   '[FindPackageShare("demo"), "child.launch.py"]))')
+        found = self.check(f'{include}, {node("b")}',
+                           packages={'demo': self.dir})
+        self.assertEqual([f.level for f in found], ['WARN'])
+
+    def test_include_loop_stops(self):
+        found = self.check('IncludeLaunchDescription(__file__)', {})
+        self.assertIn('includes itself', levels(found, 'NOTE')[0])
+
+
+def component(name):
+    return f'ComposableNode(name="{name}", plugin="x::X")'
+
+
+class ComposableTests(unittest.TestCase):
+    def test_container_loads_in_list_order(self):
+        for order, errors in (('ab', 0), ('ba', 1)):
+            body = ', '.join(component(n) for n in order)
+            found = launch('ComposableNodeContainer(name="box", '
+                           f'composable_node_descriptions=[{body}])', NEEDS_A)
+            self.assertEqual(len(levels(found, 'ERROR')), errors, order)
+            self.assertEqual(levels(found, 'WARN'), [])
+
+    def test_load_into_named_container(self):
+        body = ('Node(executable="c", name="box"), LoadComposableNodes('
+                'target_container="/ns/box", '
+                f'composable_node_descriptions=[{component("b")}])')
+        found = launch(body, {'b': {'needs': ['node:box']}})
+        self.assertEqual(found, [])
+
+    def test_log_components(self):
+        loaded = ("[INFO] [launch_ros.actions.load_composable_nodes]: "
+                  "Loaded node '/{}' in container '/box'\n")
+        early = '[exe-1] [INFO] [1.0] [b]: hello\n'
+        log = (LOG_START.format('exe', 1) + early +
+               loaded.format('b') + loaded.format('a'))
+        found = lo.check_log(log, NEEDS_A)
+        self.assertEqual(len(levels(found, 'ERROR')), 1)
+        self.assertIn('b started before node:a', levels(found, 'ERROR')[0])
+
+    def test_container_death_removes_components(self):
+        log = (LOG_START.format('exe', 1) + '[exe-1] [INFO] [1.0] [box]: up\n' +
+               "[INFO] [x]: Loaded node '/a' in container '/box'\n"
+               '[ERROR] [exe-1]: process has died [pid 1]\n' +
+               LOG_START.format('b', 2))
+        self.assertEqual(len(levels(lo.check_log(log, NEEDS_A), 'ERROR')), 1)
 
 
 class LogTests(unittest.TestCase):
@@ -117,6 +193,55 @@ class LogTests(unittest.TestCase):
                '1700.2 [manager-1] [INFO] [1700.2] [loc]: hello\n' +
                '1700.3 ' + LOG_START.format('b', 2))
         self.assertEqual(lo.check_log(log, deps), [])
+
+
+class ActivationTests(unittest.TestCase):
+    DEPS = {'b': {'activate_needs': ['state:a=active']}}
+
+    def found(self, names, autostart=True):
+        manager = ('Node(executable="lifecycle_manager", parameters=[{'
+                   f'"autostart": {autostart}, "node_names": {names}}}])')
+        return launch(f'{node("a")}, {node("b")}, {manager}', self.DEPS)
+
+    def test_manager_order(self):
+        self.assertEqual(self.found(['a', 'b']), [])
+        errors = levels(self.found(['b', 'a']), 'ERROR')
+        self.assertIn('activates b before a', errors[0])
+
+    def test_provider_outside_the_manager_is_a_warning(self):
+        self.assertEqual([f.level for f in self.found(['b'])], ['WARN'])
+
+    def test_log(self):
+        say = '[m-1] [INFO] [1.0] [lifecycle_manager_x]: {}\n'
+        up = {n: say.format(f'Activating {n}')
+                 + say.format(f'Server {n} connected with bond.') for n in 'ab'}
+        head = LOG_START.format('m', 1)
+        good = lo.check_log(head + up['a'] + up['b'], self.DEPS)
+        self.assertEqual(levels(good, 'ERROR'), [])
+        errors = levels(lo.check_log(head + up['b'] + up['a'], self.DEPS), 'ERROR')
+        self.assertIn('b was activated before state:a=active', errors[0])
+
+
+class LiveLogTests(unittest.TestCase):
+    """A trimmed log from a real Humble composed launch."""
+
+    def check(self, deps):
+        with open(sample('composed_live.log')) as f:
+            return levels(lo.check_log(f.read(), deps), 'ERROR')
+
+    def test_real_order(self):
+        manager = {'needs': ['node:map_saver'],
+                   'activate_needs': ['node:map_saver']}
+        self.assertEqual(self.check({'map_saver': {},
+                                     'lifecycle_manager_test': manager}), [])
+
+    def test_real_violations(self):
+        errors = self.check({
+            'map_saver': {'needs': ['node:lifecycle_manager_test'],
+                          'activate_needs': ['state:map_saver=active']},
+            'lifecycle_manager_test': {}})
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn('was activated before', errors[1])
 
 
 class CommandLineTests(unittest.TestCase):

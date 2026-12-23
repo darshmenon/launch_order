@@ -3,10 +3,17 @@
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
 
+NODE_CALLS = ('Node', 'LifecycleNode', 'ComposableNodeContainer',
+              'ComposableNode')
+NO_EFFECT_ON_ORDER = ('DeclareLaunchArgument', 'SetEnvironmentVariable',
+                      'SetLaunchConfiguration', 'SetParameter',
+                      'PushRosNamespace', 'LogInfo')
+NEED_KEYS = ('needs', 'activate_needs')
 KINDS = ('node', 'topic', 'service', 'state')
 STATES = ('inactive', 'active')
 
@@ -33,7 +40,7 @@ def load_deps(path):
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise InputError(f'cannot read dependency file {path}: {e!r}')
     for name, info in deps.items():
-        for need in info.get('needs', []):
+        for need in [n for k in NEED_KEYS for n in info.get(k, [])]:
             kind, _, value = need.partition(':')
             bad_state = kind == 'state' and value.partition('=')[2] not in STATES
             if kind not in KINDS or not value or bad_state:
@@ -72,14 +79,28 @@ def call_name(node):
 class LaunchReader:
     """Reads a launch file as syntax only; the file is never executed."""
 
-    def __init__(self, source):
+    def __init__(self, source, path=None, packages=None):
+        self.notes = []
+        self.nodes = {}
+        self.repeated = []
+        self.packages = packages or {}
+        self.vars = {}
+        self.path = os.path.abspath(path) if path else None
+        self.stack = [os.path.realpath(path)] if path else []
+        self.prefix = ''
+        self.read(source, 0.0, set())
+        if self.repeated:
+            self.notes.append('defined more than once, first definition used: '
+                              + ', '.join(sorted(set(self.repeated))))
+
+    def note(self, text):
+        self.notes.append(self.prefix + text)
+
+    def read(self, source, delay, gates):
         try:
             tree = ast.parse(source)
         except SyntaxError as e:
-            raise InputError(f'launch file does not parse: {e}')
-        self.vars = {}
-        self.notes = []
-        self.nodes = {}
+            raise InputError(f'{self.prefix}launch file does not parse: {e}')
         roots = []
         for n in ast.walk(tree):
             if isinstance(n, ast.Assign):
@@ -93,9 +114,9 @@ class LaunchReader:
             elif name == 'add_action' and n.args:
                 roots.append(n.args[0])
         if not roots:
-            raise InputError('no LaunchDescription actions found')
+            raise InputError(f'{self.prefix}no LaunchDescription actions found')
         for root in roots:
-            self.visit(root, 0.0, set())
+            self.visit(root, delay, gates)
 
     def resolve(self, expr):
         seen = set()
@@ -121,7 +142,7 @@ class LaunchReader:
     def node_name(self, expr):
         """Node name of a Node(...) call or a variable holding one."""
         expr = self.resolve(expr)
-        if call_name(expr) not in ('Node', 'LifecycleNode'):
+        if call_name(expr) not in NODE_CALLS:
             return None
         kw = {k.arg: k.value for k in expr.keywords}
         for key in ('name', 'executable'):
@@ -139,18 +160,27 @@ class LaunchReader:
             return
         name = call_name(expr)
         if name is None:
-            self.notes.append(f'line {expr.lineno}: action not understood, skipped')
+            self.note(f'line {expr.lineno}: action not understood, skipped')
             return
         kw = {k.arg: k.value for k in expr.keywords}
         if 'condition' in kw:
-            self.notes.append(
+            self.note(
                 f'line {expr.lineno}: condition ignored, action assumed to run')
-        if name in ('Node', 'LifecycleNode'):
-            self.add_node(expr, kw, delay, gates)
+        if name in NODE_CALLS:
+            added = self.add_node(expr, kw, delay, gates)
+            if name == 'ComposableNodeContainer' and added:
+                self.add_components(kw.get('composable_node_descriptions'),
+                                    added, delay, gates)
+        elif name == 'LoadComposableNodes':
+            self.add_components(kw.get('composable_node_descriptions'),
+                                self.container_name(kw.get('target_container')),
+                                delay, gates)
+        elif name == 'IncludeLaunchDescription':
+            self.include(expr, kw, delay, gates)
         elif name == 'TimerAction':
             period = self.value(kw.get('period', expr.args[0] if expr.args else None))
             if not isinstance(period, (int, float)):
-                self.notes.append(
+                self.note(
                     f'line {expr.lineno}: timer period is not a number, taken as 0')
                 period = 0.0
             actions = kw.get('actions', expr.args[1] if len(expr.args) > 1 else None)
@@ -163,8 +193,8 @@ class LaunchReader:
         elif name == 'RegisterEventHandler':
             handler = kw.get('event_handler', expr.args[0] if expr.args else None)
             self.visit_handler(self.resolve(handler), delay, gates)
-        elif name != 'DeclareLaunchArgument':
-            self.notes.append(f'line {expr.lineno}: {name} not followed')
+        elif name not in NO_EFFECT_ON_ORDER:
+            self.note(f'line {expr.lineno}: {name} not followed')
 
     def visit_handler(self, handler, delay, gates):
         name = call_name(handler)
@@ -174,13 +204,13 @@ class LaunchReader:
             'OnStateTransition': ('target_lifecycle_node', 'entities'),
         }
         if name not in forms:
-            self.notes.append(f'event handler {name} not followed')
+            self.note(f'event handler {name} not followed')
             return
         kw = {k.arg: k.value for k in handler.keywords}
         target_key, actions_key = forms[name]
         target = self.node_name(kw.get(target_key))
         if target is None or actions_key not in kw:
-            self.notes.append(
+            self.note(
                 f'line {handler.lineno}: {name} target not resolved, skipped')
             return
         if name == 'OnProcessStart':
@@ -194,14 +224,115 @@ class LaunchReader:
     def add_node(self, expr, kw, delay, gates):
         name = self.node_name(expr)
         if name is None:
-            self.notes.append(f'line {expr.lineno}: node name is not a literal, skipped')
-            return
+            self.note(f'line {expr.lineno}: node name is not a literal, skipped')
+            return None
+        if name in self.nodes:
+            self.repeated.append(name)
+            return name
         params = {}
         for item in self.value(kw.get('parameters'), []) or []:
             if isinstance(item, dict):
                 params.update(item)
         self.nodes[name] = Node(name, delay, set(gates),
                                 call_name(expr) == 'LifecycleNode', params)
+        return name
+
+    def container_name(self, expr):
+        name = self.node_name(expr)
+        if name is None:
+            value = self.value(expr)
+            if isinstance(value, str):
+                name = value.rsplit('/', 1)[-1]
+        return name
+
+    def add_components(self, expr, container, delay, gates):
+        """Components wait for their container and load one at a time."""
+        expr = self.resolve(expr)
+        if expr is None:
+            return
+        if not isinstance(expr, (ast.List, ast.Tuple)):
+            self.note(f'line {expr.lineno}: composable node list not understood')
+            return
+        if container is not None:
+            gates = gates | {(container, 'start')}
+        previous = None
+        for item in expr.elts:
+            item = self.resolve(item)
+            if call_name(item) != 'ComposableNode':
+                self.note(f'line {item.lineno}: composable node not understood')
+                continue
+            kw = {k.arg: k.value for k in item.keywords}
+            waits = gates | ({(previous, 'start')} if previous else set())
+            previous = self.add_node(item, kw, delay, waits) or previous
+
+    def include(self, expr, kw, delay, gates):
+        source = kw.get('launch_description_source',
+                        expr.args[0] if expr.args else None)
+        source = self.resolve(source)
+        if (call_name(source) or '').endswith('LaunchDescriptionSource'):
+            source = source.args[0] if source.args else next(
+                (k.value for k in source.keywords), None)
+        path = self.path_of(source)
+        if path is None:
+            reason = 'its path cannot be worked out'
+        elif not path.endswith('.py'):
+            reason = f'{path} is not a Python launch file'
+        elif os.path.realpath(path) in self.stack:
+            reason = f'{path} includes itself'
+        elif not os.path.isfile(path):
+            reason = f'{path} does not exist'
+        else:
+            saved = self.vars, self.path, self.prefix
+            self.vars, self.path = {}, os.path.abspath(path)
+            self.prefix = f'{os.path.basename(path)}: '
+            self.stack.append(os.path.realpath(path))
+            with open(path, errors='replace') as f:
+                self.read(f.read(), delay, gates)
+            self.stack.pop()
+            self.vars, self.path, self.prefix = saved
+            return
+        self.note(f'line {expr.lineno}: include not followed, {reason}')
+
+    def share_dir(self, package):
+        if package in self.packages:
+            return self.packages[package]
+        for prefix in os.environ.get('AMENT_PREFIX_PATH', '').split(os.pathsep):
+            share = os.path.join(prefix, 'share', package or '')
+            if prefix and package and os.path.isdir(share):
+                return share
+        return None
+
+    def path_of(self, expr, depth=0):
+        """Evaluate the usual ways of writing a path, without running code."""
+        expr = self.resolve(expr)
+        if depth > 20 or expr is None:
+            return None
+        def get(e):
+            return self.path_of(e, depth + 1)
+        def join(items, how):
+            parts = [get(i) for i in items]
+            return None if not parts or None in parts else how(parts)
+        if isinstance(expr, ast.Constant):
+            return expr.value if isinstance(expr.value, str) else None
+        if isinstance(expr, ast.Name):
+            return self.path if expr.id == '__file__' else None
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            return join(expr.elts, ''.join)
+        name = call_name(expr)
+        if name in ('get_package_share_directory', 'FindPackageShare'):
+            arg = expr.args[0] if expr.args else next(
+                (k.value for k in expr.keywords), None)
+            return self.share_dir(self.value(arg))
+        if name == 'join':
+            return join(expr.args, lambda p: os.path.join(*p))
+        if name == 'PathJoinSubstitution' and expr.args:
+            items = self.resolve(expr.args[0])
+            if isinstance(items, (ast.List, ast.Tuple)):
+                return join(items.elts, lambda p: os.path.join(*p))
+        if name in ('dirname', 'realpath', 'abspath') and expr.args:
+            path = get(expr.args[0])
+            return None if path is None else getattr(os.path, name)(path)
+        return None
 
 
 def ancestors(name, nodes):
@@ -216,15 +347,16 @@ def ancestors(name, nodes):
     return seen
 
 
-def check_launch(source, deps):
-    reader = LaunchReader(source)
+def check_launch(source, deps, path=None, packages=None):
+    reader = LaunchReader(source, path, packages)
     nodes = reader.nodes
-    managed = {}
+    managed, order = {}, {}
     for node in nodes.values():
         names = node.params.get('node_names')
         if isinstance(names, list):
-            for n in names:
+            for index, n in enumerate(names):
                 managed[n] = (node.name, node.params.get('autostart', False))
+                order[n] = (node.name, index)
 
     findings = []
     for consumer, info in deps.items():
@@ -232,22 +364,48 @@ def check_launch(source, deps):
             continue
         c = nodes[consumer]
         before = ancestors(consumer, nodes)
-        for need in info.get('needs', []):
-            names = providers_of(need, deps)
-            present = [nodes[n] for n in names if n in nodes]
-            if not present:
-                who = ', '.join(names) or 'no node in the dependency file provides it'
-                findings.append(Finding(
-                    'ERROR', f'{consumer} needs {need}, but its provider is not '
-                             f'launched ({who})'))
-                continue
-            results = [judge(c, p, need, before, nodes, managed) for p in present]
-            # With several providers, the best one decides.
-            best = min(results, key=lambda r: ('OK', 'WARN', 'ERROR').index(r[0]))
-            if best[0] != 'OK':
-                findings.append(Finding(best[0], f'{consumer} needs {need}: {best[1]}'))
+        for key in NEED_KEYS:
+            for need in info.get(key, []):
+                names = providers_of(need, deps)
+                present = [nodes[n] for n in names if n in nodes]
+                if not present:
+                    who = ', '.join(names) or 'no node in the dependency file provides it'
+                    findings.append(Finding(
+                        'ERROR', f'{consumer} needs {need}, but its provider is '
+                                 f'not launched ({who})'))
+                    continue
+                if key == 'needs':
+                    results = [judge(c, p, need, before, nodes, managed)
+                               for p in present]
+                    what = 'needs'
+                else:
+                    results = [judge_activation(c, p, need, before, nodes,
+                                                managed, order) for p in present]
+                    what = 'needs at activation'
+                # With several providers, the best one decides.
+                best = min(results,
+                           key=lambda r: ('OK', 'WARN', 'ERROR').index(r[0]))
+                if best[0] != 'OK':
+                    findings.append(Finding(
+                        best[0], f'{consumer} {what} {need}: {best[1]}'))
     findings += [Finding('NOTE', n) for n in reader.notes]
     return findings
+
+
+def judge_activation(c, p, need, before, nodes, managed, order):
+    """Like judge, for something needed only when c is activated."""
+    if c.name not in order:
+        return judge(c, p, need, before, nodes, managed)
+    manager, index = order[c.name]
+    if p.name in order and order[p.name][0] == manager:
+        # A Nav2 manager configures every node, then activates them in order.
+        if need == f'state:{p.name}=active' and order[p.name][1] >= index:
+            return 'ERROR', (f'{manager} activates {c.name} before {p.name} '
+                             '(see node_names)')
+        return 'OK', ''
+    level, reason = judge(c, p, need, before, nodes, managed)
+    # Activation comes after process start, so start order alone proves nothing.
+    return ('WARN' if level == 'ERROR' else level), reason
 
 
 def judge(c, p, need, before, nodes, managed):
@@ -290,7 +448,10 @@ OUTPUT = re.compile(
     r'\[[\d.]+\] \[([^\]]+)\]: (.*)')
 
 
-def process_names(lines, deps):
+LOADED = re.compile(r"Loaded node '([^']+)' in container '([^']+)'")
+
+
+def process_names(lines, deps, components):
     """Map process tags such as lifecycle_manager-3 to node names."""
     loggers, tags = {}, {}
     for line in lines:
@@ -306,45 +467,72 @@ def process_names(lines, deps):
         if tag in by_process or base in by_process:
             names[tag] = by_process.get(tag, by_process.get(base))
             continue
-        known = [n for n in loggers.get(tag, []) if n in deps]
+        # A container also prints under the names of the components in it.
+        known = [n for n in loggers.get(tag, [])
+                 if n in deps and n not in components]
         names[tag] = base if base in deps else (known[0] if known else base)
     return names
 
 
 def check_log(text, deps):
     lines = [ANSI.sub('', line) for line in text.splitlines()]
-    names = process_names(lines, deps)
+    loads = [LOADED.search(line) for line in lines]
+    components = {m[1].rsplit('/', 1)[-1] for m in loads if m}
+    names = process_names(lines, deps, components)
     if not names:
         raise InputError('no "process started" lines found in the log')
 
     running, reached, seen = set(), set(), set()
     checked, pending, findings = set(), [], []
 
+    hosted, tag_loggers = {}, {}
+    activated, late = set(), []
+
+    def activate(name, number):
+        if name not in activated:
+            activated.add(name)
+            for need in deps.get(name, {}).get('activate_needs', []):
+                if not satisfied(need, deps, running - {name}, reached):
+                    late.append((name, need, number))
+
+    def start(name, number):
+        running.add(name)
+        seen.add(name)
+        if name not in checked:
+            checked.add(name)
+            for need in deps.get(name, {}).get('needs', []):
+                if not satisfied(need, deps, running - {name}, reached):
+                    pending.append((name, need, number))
+
     for number, line in enumerate(lines, 1):
         m = STARTED.search(line)
         if m:
-            name = names[f'{m[1]}-{m[2]}']
-            running.add(name)
-            seen.add(name)
-            if name not in checked:
-                checked.add(name)
-                for need in deps.get(name, {}).get('needs', []):
-                    if not satisfied(need, deps, running - {name}, reached):
-                        pending.append((name, need, number))
+            start(names[f'{m[1]}-{m[2]}'], number)
+            continue
+        m = LOADED.search(line)
+        if m:
+            name, container = (x.rsplit('/', 1)[-1] for x in m.groups())
+            hosted.setdefault(container, set()).add(name)
+            start(name, number)
             continue
         m = ENDED.search(line)
         if m and m[1] in names:
-            name = names[m[1]]
-            running.discard(name)
-            reached -= {(name, s) for s in STATES}
+            gone = {names[m[1]]}
+            for container, inside in hosted.items():
+                if container in gone or container in tag_loggers.get(m[1], ()):
+                    gone |= inside
+            running -= gone
+            reached -= {(n, s) for n in gone for s in STATES}
             continue
         m = OUTPUT.search(line)
         if not m:
             continue
         logger, message = m[2], m[3].strip()
+        tag_loggers.setdefault(m[1], set()).add(logger)
         if 'lifecycle_manager' in logger:
             activating = re.fullmatch(r'Activating (\S+)', message)
             if activating:
+                activate(activating[1], number)
                 reached.add((activating[1], 'inactive'))
             bonded = re.fullmatch(r'Server (\S+) connected with bond\.', message)
             if bonded:
@@ -353,7 +541,9 @@ def check_log(text, deps):
             name = message[len('Creating bond ('):].partition(')')[0]
             reached.update((name, s) for s in STATES)
 
-    for consumer, need, number in pending:
+    problems = ([(c, n, i, 'started') for c, n, i in pending]
+                + [(c, n, i, 'was activated') for c, n, i in late])
+    for consumer, need, number, happened in sorted(problems, key=lambda p: p[2]):
         names_needed = providers_of(need, deps)
         if not any(n in seen for n in names_needed):
             tail = 'its provider never started'
@@ -364,7 +554,7 @@ def check_log(text, deps):
         else:
             tail = 'no provider was running yet'
         findings.append(Finding(
-            'ERROR', f'line {number}: {consumer} started before {need} ({tail})'))
+            'ERROR', f'line {number}: {consumer} {happened} before {need} ({tail})'))
     findings += [Finding('NOTE', f'{n} is in the dependency file but never started')
                  for n in deps if n not in seen]
     return findings
@@ -385,13 +575,21 @@ def main(argv=None):
     parser.add_argument('-d', '--deps', required=True, help='dependency JSON file')
     parser.add_argument('--strict', action='store_true',
                         help='exit 1 on warnings too')
+    parser.add_argument('-p', '--package', action='append', default=[],
+                        metavar='NAME=DIR',
+                        help='share folder of a package used by included files')
     args = parser.parse_args(argv)
+    if any('=' not in p for p in args.package):
+        parser.error('--package takes NAME=DIR')
+    packages = dict(p.split('=', 1) for p in args.package)
     try:
         deps = load_deps(args.deps)
         with open(args.input, errors='replace') as f:
             text = f.read()
-        check = check_launch if args.input.endswith('.py') else check_log
-        findings = check(text, deps)
+        if args.input.endswith('.py'):
+            findings = check_launch(text, deps, args.input, packages)
+        else:
+            findings = check_log(text, deps)
     except (InputError, OSError) as e:
         print(f'launch_order: {e}', file=sys.stderr)
         return 2

@@ -1,0 +1,25 @@
+[INFO] [launch]: Default logging verbosity is set to INFO
+[INFO] [component_container_isolated-1]: process started with pid [1502039]
+[component_container_isolated-1] [INFO] [1798053843.432844022] [box]: Load Library: /opt/ros/humble/lib/libmap_server_core.so
+[component_container_isolated-1] [INFO] [1798053843.509004513] [box]: Instantiate class: rclcpp_components::NodeFactoryTemplate<nav2_map_server::MapSaver>
+[component_container_isolated-1] [INFO] [1798053843.579155021] [map_saver]: 
+[component_container_isolated-1] 	map_saver lifecycle node launched. 
+[component_container_isolated-1] 	Waiting on external lifecycle transitions to activate
+[component_container_isolated-1] 	See https://design.ros2.org/articles/node_lifecycle.html for more information.
+[component_container_isolated-1] [INFO] [1798053843.580250967] [map_saver]: Creating
+[INFO] [launch_ros.actions.load_composable_nodes]: Loaded node '/map_saver' in container '/box'
+[component_container_isolated-1] [INFO] [1798053843.592210841] [box]: Load Library: /opt/ros/humble/lib/libnav2_lifecycle_manager_core.so
+[component_container_isolated-1] [INFO] [1798053843.599477785] [box]: Instantiate class: rclcpp_components::NodeFactoryTemplate<nav2_lifecycle_manager::LifecycleManager>
+[component_container_isolated-1] [INFO] [1798053843.652702245] [lifecycle_manager_test]: Creating
+[component_container_isolated-1] [INFO] [1798053843.663740241] [lifecycle_manager_test]: [34m[1mCreating and initializing lifecycle service clients[0m[0m
+[INFO] [launch_ros.actions.load_composable_nodes]: Loaded node '/lifecycle_manager_test' in container '/box'
+[component_container_isolated-1] [INFO] [1798053843.681366575] [lifecycle_manager_test]: [34m[1mStarting managed nodes bringup...[0m[0m
+[component_container_isolated-1] [INFO] [1798053843.681628737] [lifecycle_manager_test]: [34m[1mConfiguring map_saver[0m[0m
+[component_container_isolated-1] [INFO] [1798053843.682537733] [map_saver]: Configuring
+[component_container_isolated-1] [INFO] [1798053843.693369381] [lifecycle_manager_test]: [34m[1mActivating map_saver[0m[0m
+[component_container_isolated-1] [INFO] [1798053843.695786314] [map_saver]: Activating
+[component_container_isolated-1] [INFO] [1798053843.696792571] [map_saver]: Creating bond (map_saver) to lifecycle manager.
+[component_container_isolated-1] [INFO] [1798053843.810664538] [lifecycle_manager_test]: Server map_saver connected with bond.
+[component_container_isolated-1] [INFO] [1798053843.813690915] [lifecycle_manager_test]: [34m[1mManaged nodes are active[0m[0m
+[component_container_isolated-1] [INFO] [1798053843.813839006] [lifecycle_manager_test]: [34m[1mCreating bond timer...[0m[0m
+[ERROR] [component_container_isolated-1]: process has died [pid 1502039, exit code -9, cmd '/opt/ros/humble/lib/rclcpp_components/component_container_isolated --ros-args -r __node:=box -r __ns:=/'].

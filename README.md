@@ -18,8 +18,15 @@ ERROR: line 16: goal_sender started before state:bt_navigator=active (bt_navigat
 2 error(s), 0 warning(s)
 ```
 
-To check your own system, save the console output of `ros2 launch` (or use the
-`launch.log` under `~/.ros/log/`) and pass it in place of the sample.
+To check your own system, save the console output and pass it in place of the
+sample:
+
+```bash
+ros2 launch my_pkg bringup.launch.py 2>&1 | tee run.log
+```
+
+The `launch.log` under `~/.ros/log/` also works, but it leaves out the output of
+nodes set to `output='screen'`, so lifecycle states may be missing from it.
 
 ## Dependency file
 
@@ -39,6 +46,7 @@ The tool does not guess what a node needs. You list it:
 |-----|---------|
 | `topics`, `services` | What the node provides |
 | `needs` | `node:NAME`, `topic:NAME`, `service:NAME`, `state:NODE=inactive` or `state:NODE=active` |
+| `activate_needs` | Same forms as `needs`, checked when a lifecycle manager activates the node |
 | `process` | Process name in the log (`my_exec` or `my_exec-3`), if it cannot be matched to the node name |
 
 ## What the results mean
@@ -52,17 +60,26 @@ The tool does not guess what a node needs. You list it:
 Exit status is 1 if there are errors (or warnings, with `--strict`), 2 for bad
 input, and 0 otherwise. Check the notes before trusting a clean result.
 
+## What is followed in launch files
+
+- `TimerAction`, `GroupAction`, `OnProcessStart`, `OnProcessExit` and
+  `OnStateTransition`.
+- `IncludeLaunchDescription` of Python launch files. Packages are found through
+  `AMENT_PREFIX_PATH` (source your workspace), or give
+  `--package NAME=SHARE_DIR`.
+- `ComposableNodeContainer` and `LoadComposableNodes`: components wait for their
+  container and load one at a time, in list order.
+- Lifecycle manager `node_names` order, for `activate_needs`.
+
 ## Limits
 
-- Launch files are read as syntax and never executed. Included launch files,
-  composable nodes, `OpaqueFunction` and computed node names are not followed.
-  Conditions are ignored: every action is assumed to run.
-- Followed ordering: `TimerAction`, `GroupAction`, `OnProcessStart`,
-  `OnProcessExit` and `OnStateTransition`.
-- Needs are checked at process start, not at the moment a lifecycle node is
-  activated.
+- Launch files are read as syntax and never executed. `OpaqueFunction`, XML and
+  YAML launch files, and computed names or paths are not followed.
+- Conditions and launch arguments are ignored: every action is assumed to run.
+  If a node is defined twice, the first definition is used.
 - In logs, a topic or service counts as available once its node's process has
-  started. Lifecycle states come from Nav2 lifecycle manager and bond messages.
+  started or its component is loaded. Lifecycle states come from Nav2 lifecycle
+  manager and bond messages.
 
 ## Tests
 
