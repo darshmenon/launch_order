@@ -100,6 +100,157 @@ class LaunchTests(unittest.TestCase):
         self.assertIn('does not exist', levels(found, 'NOTE')[0])
 
 
+def launch_args(body, deps, args=None):
+    return lo.check_launch(f'LaunchDescription([{body}])', deps, args=args)
+
+
+class ConditionTests(unittest.TestCase):
+    DECLARE = 'DeclareLaunchArgument("use_a", default_value="{}")'
+    COND = ('Node(executable="a", condition={}(LaunchConfiguration("use_a")))')
+
+    def run_case(self, default, cond='IfCondition', args=None):
+        body = ', '.join([self.DECLARE.format(default), self.COND.format(cond),
+                          timer(1, 'b')])
+        return launch_args(body, NEEDS_A, args)
+
+    def test_false_default_removes_the_provider(self):
+        found = self.run_case('false')
+        self.assertEqual(len(levels(found, 'ERROR')), 1)
+        self.assertEqual(levels(found, 'NOTE'), [])
+
+    def test_true_default_keeps_it(self):
+        found = self.run_case('true')
+        self.assertEqual(levels(found, 'ERROR'), [])
+
+    def test_unless_condition(self):
+        self.assertEqual(len(levels(self.run_case('true', 'UnlessCondition'),
+                                    'ERROR')), 1)
+        self.assertEqual(levels(self.run_case('false', 'UnlessCondition'),
+                                'ERROR'), [])
+
+    def test_command_line_argument_overrides_default(self):
+        found = self.run_case('false', args={'use_a': 'true'})
+        self.assertEqual(levels(found, 'ERROR'), [])
+
+    def test_default_in_launch_configuration(self):
+        body = ('Node(executable="a", condition=IfCondition('
+                'LaunchConfiguration("x", default="0"))), ' + timer(1, 'b'))
+        self.assertEqual(len(levels(launch_args(body, NEEDS_A), 'ERROR')), 1)
+
+    def test_unknown_value_is_a_note_and_assumed_to_run(self):
+        body = ('Node(executable="a", condition=IfCondition('
+                'LaunchConfiguration("x"))), ' + timer(1, 'b'))
+        found = launch_args(body, NEEDS_A)
+        self.assertEqual(levels(found, 'ERROR'), [])
+        self.assertTrue(any('not evaluated' in n for n in levels(found, 'NOTE')))
+
+    def test_expression_condition_is_a_note(self):
+        body = ('Node(executable="a", condition=IfCondition('
+                'PythonExpression(["1 + 1"])))')
+        found = launch_args(body, {})
+        self.assertTrue(any('not evaluated' in n for n in levels(found, 'NOTE')))
+
+    def test_condition_on_a_group_skips_its_contents(self):
+        body = ('GroupAction(condition=IfCondition("false"), actions=['
+                + node('a') + ']), ' + timer(1, 'b'))
+        self.assertEqual(len(levels(launch_args(body, NEEDS_A), 'ERROR')), 1)
+
+    def test_set_launch_configuration(self):
+        body = ('SetLaunchConfiguration("m", "false"), Node(executable="a", '
+                'condition=IfCondition(LaunchConfiguration("m"))), '
+                + timer(1, 'b'))
+        self.assertEqual(len(levels(launch_args(body, NEEDS_A), 'ERROR')), 1)
+
+    def test_command_line_option(self):
+        with tempfile.TemporaryDirectory() as d:
+            lf, df = os.path.join(d, 'l.py'), os.path.join(d, 'd.json')
+            with open(lf, 'w') as f:
+                f.write('LaunchDescription([' + self.DECLARE.format('false')
+                        + ', ' + self.COND.format('IfCondition') + ', '
+                        + timer(1, 'b') + '])')
+            with open(df, 'w') as f:
+                json.dump({'nodes': {'b': {'needs': ['node:a']},
+                                     'a': {}}}, f)
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(lo.main([lf, '-d', df]), 1)
+                self.assertEqual(lo.main([lf, '-d', df, '-a', 'use_a=true']), 0)
+
+
+def with_function(source, deps, args=None):
+    return lo.check_launch(source, deps, args=args)
+
+
+class OpaqueTests(unittest.TestCase):
+    def test_literal_return_list(self):
+        src = (f'def make(context):\n    return [{node("a")}]\n'
+               f'LaunchDescription([OpaqueFunction(function=make), '
+               f'{timer(1, "b")}])')
+        found = with_function(src, NEEDS_A)
+        self.assertEqual(levels(found, 'ERROR'), [])
+        self.assertEqual(levels(found, 'NOTE'), [])
+
+    def test_missing_provider_inside_function_still_found(self):
+        src = (f'def make(context):\n    return [{node("c")}]\n'
+               f'LaunchDescription([OpaqueFunction(function=make), '
+               f'{timer(1, "b")}])')
+        self.assertEqual(len(levels(with_function(src, NEEDS_A), 'ERROR')), 1)
+
+    def test_lambda_and_positional(self):
+        src = (f'LaunchDescription([OpaqueFunction(lambda context: '
+               f'[{node("a")}]), {timer(1, "b")}])')
+        self.assertEqual(levels(with_function(src, NEEDS_A), 'ERROR'), [])
+
+    def test_append_and_extend(self):
+        src = ('def make(context):\n    acts = []\n'
+               f'    acts.append({node("a")})\n    acts += [{node("c")}]\n'
+               '    return acts\n'
+               f'LaunchDescription([OpaqueFunction(function=make), '
+               f'{timer(1, "b")}])')
+        self.assertEqual(levels(with_function(src, NEEDS_A), 'ERROR'), [])
+
+    def test_if_on_launch_configuration(self):
+        src = ('def make(context):\n'
+               '    mode = LaunchConfiguration("mode").perform(context)\n'
+               '    if mode == "full":\n'
+               f'        return [{node("a")}]\n'
+               '    return []\n'
+               'LaunchDescription([DeclareLaunchArgument("mode", '
+               'default_value="lite"), OpaqueFunction(function=make), '
+               f'{timer(1, "b")}])')
+        self.assertEqual(len(levels(with_function(src, NEEDS_A), 'ERROR')), 1)
+        found = with_function(src, NEEDS_A, {'mode': 'full'})
+        self.assertEqual(levels(found, 'ERROR'), [])
+
+    def test_unknown_if_is_reported_not_guessed(self):
+        src = ('def make(context):\n'
+               '    if os.path.exists("/x"):\n'
+               f'        return [{node("a")}]\n'
+               f'    return [{node("c")}]\n'
+               f'LaunchDescription([OpaqueFunction(function=make)])')
+        found = with_function(src, {})
+        notes = levels(found, 'NOTE')
+        self.assertTrue(any('cannot be evaluated' in n for n in notes), notes)
+
+    def test_for_loop_is_reported(self):
+        src = ('def make(context):\n    out = []\n'
+               '    for i in range(3):\n'
+               f'        out.append({node("a")})\n    return out\n'
+               'LaunchDescription([OpaqueFunction(function=make)])')
+        notes = levels(with_function(src, {}), 'NOTE')
+        self.assertTrue(any('For statement' in n for n in notes), notes)
+
+    def test_undefined_function_is_reported(self):
+        src = 'LaunchDescription([OpaqueFunction(function=imported_fn)])'
+        notes = levels(with_function(src, {}), 'NOTE')
+        self.assertTrue(any('OpaqueFunction not followed' in n for n in notes))
+
+    def test_function_locals_do_not_leak(self):
+        src = ('def make(context):\n    n = ' + node('a') + '\n    return [n]\n'
+               'LaunchDescription([OpaqueFunction(function=make), '
+               f'{timer(1, "b")}])')
+        self.assertEqual(levels(with_function(src, NEEDS_A), 'ERROR'), [])
+
+
 class IncludeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -253,6 +404,31 @@ class CommandLineTests(unittest.TestCase):
         deps = sample('deps.json')
         self.assertEqual(self.run_main(sample('sample.log'), '-d', deps), 1)
         self.assertEqual(self.run_main('missing.log', '-d', deps), 2)
+
+    def test_json_output(self):
+        out = StringIO()
+        with redirect_stdout(out):
+            status = lo.main([sample('sample.log'), '-d', sample('deps.json'),
+                              '--json'])
+        data = json.loads(out.getvalue())
+        self.assertEqual(status, 1)
+        self.assertEqual(data['exit_status'], 1)
+        self.assertEqual(data['errors'], 2)
+        self.assertEqual(data['findings'][0]['level'], 'ERROR')
+        self.assertIn('dashboard', data['findings'][0]['message'])
+
+    def test_json_clean_run(self):
+        with tempfile.NamedTemporaryFile('w', suffix='.py') as f:
+            f.write(f'LaunchDescription([{node("a")}])')
+            f.flush()
+            with tempfile.NamedTemporaryFile('w', suffix='.json') as d:
+                json.dump({'nodes': {'a': {}}}, d)
+                d.flush()
+                out = StringIO()
+                with redirect_stdout(out):
+                    status = lo.main([f.name, '-d', d.name, '--json'])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(out.getvalue())['findings'], [])
 
     def test_bad_need_is_rejected(self):
         with tempfile.NamedTemporaryFile('w', suffix='.json') as f:

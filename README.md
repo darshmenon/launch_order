@@ -28,6 +28,14 @@ ros2 launch my_pkg bringup.launch.py 2>&1 | tee run.log
 The `launch.log` under `~/.ros/log/` also works, but it leaves out the output of
 nodes set to `output='screen'`, so lifecycle states may be missing from it.
 
+For CI, add `--json` to print one JSON object (`findings` with `level` and
+`message`, the counts `errors`, `warnings` and `notes`, and `exit_status`)
+instead of text. The exit status is the same.
+
+```bash
+python3 launch_order.py bringup.launch.py --deps deps.json --json
+```
+
 ## Dependency file
 
 The tool does not guess what a node needs. You list it:
@@ -70,13 +78,25 @@ input, and 0 otherwise. Check the notes before trusting a clean result.
 - `ComposableNodeContainer` and `LoadComposableNodes`: components wait for their
   container and load one at a time, in list order.
 - Lifecycle manager `node_names` order, for `activate_needs`.
+- `IfCondition` and `UnlessCondition` on a `LaunchConfiguration`, a literal, or
+  a `DeclareLaunchArgument` default. Values come from `DeclareLaunchArgument`
+  defaults, `SetLaunchConfiguration` and `--arg NAME=VALUE` on the command line,
+  and an action whose condition is false is left out. If the value is not
+  known, the action is assumed to run and a `NOTE` says so.
+- `OpaqueFunction` when the function is defined in the same file (or a lambda).
+  Literal `return [...]` lists, `append`, `extend` and `+=` on a local list,
+  `LaunchConfiguration('x').perform(context)`, and `if` tests that compare
+  those values with literals are followed. Anything else (loops, other calls,
+  `if` tests it cannot evaluate, functions from other modules) is reported as
+  a `NOTE` and not guessed.
 
 ## Limits
 
-- Launch files are read as syntax and never executed. `OpaqueFunction`, XML and
-  YAML launch files, and computed names or paths are not followed.
-- Conditions and launch arguments are ignored: every action is assumed to run.
-  If a node is defined twice, the first definition is used.
+- Launch files are read as syntax and never executed. XML and YAML launch
+  files, and computed names or paths are not followed.
+- Conditions other than `IfCondition` and `UnlessCondition` (for example
+  `PythonExpression`), and `launch_arguments` passed to an included file, are
+  not evaluated. If a node is defined twice, the first definition is used.
 - In logs, a topic or service counts as available once its node's process has
   started or its component is loaded. Lifecycle states come from Nav2 lifecycle
   manager and bond messages.
