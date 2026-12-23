@@ -1,0 +1,22 @@
+[INFO] [map_server-1]: process started with pid [101]
+[INFO] [amcl-2]: process started with pid [102]
+[INFO] [bt_navigator-3]: process started with pid [103]
+[INFO] [lifecycle_manager-4]: process started with pid [104]
+[INFO] [dashboard-5]: process started with pid [105]
+[lifecycle_manager-4] [INFO] [1700000000.005] [lifecycle_manager_navigation]: Starting managed nodes bringup...
+[lifecycle_manager-4] [INFO] [1700000000.006] [lifecycle_manager_navigation]: Activating map_server
+[map_server-1] [INFO] [1700000000.007] [map_server]: Activating
+[map_server-1] [INFO] [1700000000.008] [map_server]: Creating bond (map_server) to lifecycle manager.
+[lifecycle_manager-4] [INFO] [1700000000.009] [lifecycle_manager_navigation]: Server map_server connected with bond.
+[lifecycle_manager-4] [INFO] [1700000000.010] [lifecycle_manager_navigation]: Activating amcl
+[amcl-2] [INFO] [1700000000.011] [amcl]: Activating
+[amcl-2] [INFO] [1700000000.012] [amcl]: Creating bond (amcl) to lifecycle manager.
+[lifecycle_manager-4] [INFO] [1700000000.013] [lifecycle_manager_navigation]: Server amcl connected with bond.
+[INFO] [initial_pose-6]: process started with pid [106]
+[INFO] [goal_sender-7]: process started with pid [107]
+[lifecycle_manager-4] [INFO] [1700000000.016] [lifecycle_manager_navigation]: Activating bt_navigator
+[bt_navigator-3] [INFO] [1700000000.017] [bt_navigator]: Activating
+[bt_navigator-3] [INFO] [1700000000.018] [bt_navigator]: Creating bond (bt_navigator) to lifecycle manager.
+[lifecycle_manager-4] [INFO] [1700000000.019] [lifecycle_manager_navigation]: Server bt_navigator connected with bond.
+[lifecycle_manager-4] [INFO] [1700000000.020] [lifecycle_manager_navigation]: Managed nodes are active
+[INFO] [fleet_monitor-8]: process started with pid [108]

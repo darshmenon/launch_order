@@ -1,0 +1,11 @@
+{
+  "nodes": {
+    "map_server": {"topics": ["/map"]},
+    "amcl": {"needs": ["topic:/map"]},
+    "bt_navigator": {"services": ["/navigate_to_pose"]},
+    "initial_pose": {"needs": ["state:amcl=active"]},
+    "goal_sender": {"needs": ["state:bt_navigator=active"]},
+    "dashboard": {"needs": ["node:fleet_monitor"]},
+    "fleet_monitor": {}
+  }
+}
