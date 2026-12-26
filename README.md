@@ -15,8 +15,9 @@ launch_order --help
 ## Try it
 
 ```bash
-python3 launch_order.py samples/sample_launch.py --deps samples/deps.json
-python3 launch_order.py samples/sample.log --deps samples/deps.json
+# the samples are in the repository: run these from a checkout
+launch_order samples/sample_launch.py --deps samples/deps.json
+launch_order samples/sample.log --deps samples/deps.json
 ```
 
 ```
@@ -40,7 +41,7 @@ For CI, add `--json` to print one JSON object (`findings` with `level` and
 instead of text. The exit status is the same.
 
 ```bash
-python3 launch_order.py bringup.launch.py --deps deps.json --json
+launch_order bringup.launch.py --deps deps.json --json
 ```
 
 ## Dependency file
