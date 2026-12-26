@@ -5,6 +5,13 @@ states they depend on. It reads a Python launch file or a saved launch log, so
 no ROS installation or running graph is needed. Python 3.10+, standard library
 only.
 
+## Install
+
+```bash
+pip install git+https://github.com/darshmenon/launch_order
+launch_order --help
+```
+
 ## Try it
 
 ```bash

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "launch-order"
+version = "0.1.0"
+authors = [{name = "darshmenon"}]
+description = "Find nodes that start before what they depend on in ROS 2 launches"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/darshmenon/launch_order"
+Issues = "https://github.com/darshmenon/launch_order/issues"
+
+[project.scripts]
+launch_order = "launch_order:main"
+
+[tool.setuptools]
+py-modules = ["launch_order"]
